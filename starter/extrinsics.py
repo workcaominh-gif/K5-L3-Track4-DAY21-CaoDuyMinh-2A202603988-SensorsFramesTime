@@ -27,7 +27,27 @@ def pole_residuals(log, calib: dict, segment: str = "S0") -> dict:
     Trả dict các mảng (theo pole_id tăng dần): pole_id, Z (độ sâu trong {C}, m), du, dv (px, LiDAR − camera),
     c_L (n, 3) tâm trung bình trong {L}, uv_cam (n, 2).
     """
-    raise NotImplementedError("TODO CP4: pole_residuals")
+    t0, t1 = log.segment(segment)
+    cen = scan_centers(log.lidar, calib["pole_radius"])
+    stamp = log.lidar["scan_stamp"][cen["scan_id"]]
+    in_seg = (stamp >= t0) & (stamp <= t1)
+    cam = log.camera
+    cam_in = (cam["t_meas"] >= t0) & (cam["t_meas"] <= t1)
+    ids, cL, uv_cam = [], [], []
+    for pid in np.unique(cen["pole_id"][in_seg]):
+        m_cam = cam_in & (cam["pole_id"] == pid)
+        if not m_cam.any():
+            continue                      # chỉ giữ cọc có ở cả hai nguồn
+        m_l = in_seg & (cen["pole_id"] == pid)
+        ids.append(pid)
+        cL.append(cen["c_L"][m_l].mean(axis=0))
+        uv_cam.append([cam["u"][m_cam].mean(), cam["v"][m_cam].mean()])
+    ids, cL, uv_cam = np.asarray(ids, int), np.asarray(cL, float).reshape(-1, 3), np.asarray(uv_cam, float).reshape(-1, 2)
+    T_C_L = frames.lidar_to_camera_T(calib["T_B_L"], calib["T_B_C"])
+    P_C = frames.transform(T_C_L, cL)
+    uv_l, _ = camera.project(calib["K"], P_C)
+    du = uv_l - uv_cam
+    return {"pole_id": ids, "Z": P_C[:, 2], "du": du[:, 0], "dv": du[:, 1], "c_L": cL, "uv_cam": uv_cam}
 
 
 def classify_offset(Z, du, f: float) -> dict:
@@ -38,7 +58,16 @@ def classify_offset(Z, du, f: float) -> dict:
          "kind": "rotation" nếu |d| < 0,01 m, "translation" nếu |a| < 1 px, ngược lại "both"}.
     Cần ít nhất 2 khoảng cách khác nhau; ít hơn thì ném ValueError.
     """
-    raise NotImplementedError("TODO CP4: classify_offset")
+    Z = np.asarray(Z, float)
+    du = np.asarray(du, float)
+    if np.unique(np.round(Z, 6)).size < 2:
+        raise ValueError("cần ít nhất 2 khoảng cách khác nhau")
+    A = np.column_stack([np.ones_like(Z), 1.0 / Z])     # du = a·1 + b·(1/Z)
+    (a, b), *_ = np.linalg.lstsq(A, du, rcond=None)
+    theta = float(np.degrees(np.arctan(a / f)))
+    d = float(b / f)
+    kind = "rotation" if abs(d) < 0.01 else ("translation" if abs(a) < 1.0 else "both")
+    return {"a_px": float(a), "b_px_m": float(b), "theta_deg": theta, "d_m": d, "kind": kind}
 
 
 def refine_extrinsics(log, calib: dict, init: dict | None = None,
@@ -51,4 +80,37 @@ def refine_extrinsics(log, calib: dict, init: dict | None = None,
     Trả (calib_mới, info) với calib_mới là bản sao calib có T_B_L đã sửa theo quy ước đầu tệp,
     info = {"theta_deg", "d_m", "rms_before_px", "rms_after_px"}.
     """
-    raise NotImplementedError("TODO CP4: refine_extrinsics")
+    res = pole_residuals(log, calib, "S0")
+    c_L, uv_cam = res["c_L"], res["uv_cam"]
+    K, T_B_L, T_B_C = calib["K"], calib["T_B_L"], calib["T_B_C"]
+    if init is None:
+        init = classify_offset(res["Z"], res["du"], K[0, 0])
+    R0, t0 = T_B_L[:3, :3], T_B_L[:3, 3]
+
+    def new_T_B_L(theta_deg, d):
+        return frames.make_T(frames.rot_z(np.radians(theta_deg)) @ R0, t0 + np.array([0.0, d, 0.0]))
+
+    def cost(theta_deg, d):
+        T_C_L = frames.lidar_to_camera_T(new_T_B_L(theta_deg, d), T_B_C)
+        uv, _ = camera.project(K, frames.transform(T_C_L, c_L))
+        return camera.reprojection_rmse(uv, uv_cam)
+
+    def grid_search(th_c, d_c, th_span, d_span):
+        ths = np.linspace(th_c - th_span, th_c + th_span, 31)
+        ds = np.linspace(d_c - d_span, d_c + d_span, 31)
+        best = (np.inf, th_c, d_c)
+        for th in ths:
+            for d in ds:
+                c = cost(th, d)
+                if c < best[0]:
+                    best = (c, th, d)
+        return best, (ths[1] - ths[0]), (ds[1] - ds[0])
+
+    best, dth, dd = grid_search(init["theta_deg"], init["d_m"], span_deg, span_m)         # lưới thô
+    # lưới mịn: bước = 1/10 bước thô, 31 điểm nên nửa bề rộng = 15 bước mịn = 1,5 bước thô
+    best, _, _ = grid_search(best[1], best[2], 1.5 * dth, 1.5 * dd)
+    _, theta, d = best
+    new_calib = dict(calib)
+    new_calib["T_B_L"] = new_T_B_L(theta, d)
+    return new_calib, {"theta_deg": float(theta), "d_m": float(d),
+                       "rms_before_px": float(cost(0.0, 0.0)), "rms_after_px": float(cost(theta, d))}
